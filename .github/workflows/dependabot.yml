@@ -1,185 +1,73 @@
-
 name: dependabot
-
 on:
   workflow_dispatch:
   schedule:
     - cron: "0 */6 * * *"
-
-permissions:
-  contents: write
-  actions: write
-
-concurrency:
-  group: dependabot-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
     steps:
-      - name: Checkout
+      - name: checkout
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
-          ref: main
 
       - name: Update Makefile
         id: update_makefile
-        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -Eeuo pipefail
+          latest_commit_info="$(curl -sf --retry 3 --retry-delay 5 \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/olicesx/dae/commits/latest)"
 
-          API_URL="https://api.github.com/repos/olicesx/dae/commits/latest"
-          MAKEFILE="./duck/Makefile"
-
-          echo "Fetching latest upstream commit..."
-
-          latest_commit_info="$(
-            curl --silent --show-error --fail-with-body \
-              --retry 3 \
-              --retry-delay 5 \
-              --retry-all-errors \
-              --connect-timeout 15 \
-              --max-time 60 \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "$API_URL"
-          )" || {
-            echo "::error::Failed to fetch upstream commit."
-            exit 1
-          }
-
-          # Validate API response.
-          if ! echo "$latest_commit_info" | jq -e '
-            (.sha | type == "string" and test("^[0-9a-fA-F]{40}$"))
-            and
-            (.commit.committer.date | type == "string" and length > 0)
-          ' >/dev/null; then
-            echo "::error::Invalid upstream commit API response."
-            echo "$latest_commit_info" | jq . 2>/dev/null || echo "$latest_commit_info"
+          if ! echo "$latest_commit_info" | jq -e '.sha' >/dev/null 2>&1; then
+            echo "❌ 错误: 无法获取上游 Commit 信息，API 返回内容如下："
+            echo "$latest_commit_info"
             exit 1
           fi
 
           latest_commit_full="$(echo "$latest_commit_info" | jq -r '.sha')"
+          current_commit_full=$(grep 'PKG_SOURCE_VERSION:=' ./duck/Makefile | cut -d '=' -f 2)
 
-          latest_commit_date="$(
-            echo "$latest_commit_info" |
-              jq -r '.commit.committer.date'
-          )"
-
-          # Convert commit date to YYYY.MM.DD.
-          latest_core_date="$(
-            date -u -d "$latest_commit_date" '+%Y.%m.%d'
-          )"
-
-          latest_commit="${latest_commit_full:0:7}"
-
-          echo "Latest upstream commit: $latest_commit_full"
-          echo "Latest upstream date: $latest_core_date"
-
-          # Verify Makefile exists.
-          if [[ ! -f "$MAKEFILE" ]]; then
-            echo "::error::Makefile not found: $MAKEFILE"
-            exit 1
-          fi
-
-          # Verify required variables exist.
-          for variable in \
-            PKG_RELEASE \
-            PKG_VERSION \
-            PKG_SOURCE_VERSION \
-            PKG_BUILD_VERSION \
-            PKG_SOURCE_DATE
-          do
-            if ! grep -q "^${variable}:=" "$MAKEFILE"; then
-              echo "::error::Missing Makefile variable: $variable"
-              exit 1
-            fi
-          done
-
-          current_commit_full="$(
-            sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE" |
-              head -n 1 |
-              tr -d '[:space:]'
-          )"
-
-          if [[ "$current_commit_full" == "$latest_commit_full" ]]; then
-            echo "Upstream is already up-to-date ($latest_commit_full)."
-            echo "updated=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          echo "Updating Makefile..."
-          echo "Old commit: $current_commit_full"
-          echo "New commit: $latest_commit_full"
-
-          # Update package metadata.
-          sed -i \
-            -e "s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/" \
-            -e "s/^PKG_VERSION:=.*/PKG_VERSION:=${latest_core_date}/" \
-            -e "s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=${latest_commit_full}/" \
-            -e "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=alpha-${latest_commit}/" \
-            -e "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=${latest_core_date}/" \
-            "$MAKEFILE"
-
-          # Verify updated commit.
-          updated_commit_full="$(
-            sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE" |
-              head -n 1 |
-              tr -d '[:space:]'
-          )"
-
-          if [[ "$updated_commit_full" != "$latest_commit_full" ]]; then
-            echo "::error::Makefile update verification failed."
-            exit 1
-          fi
-
-          if git diff --quiet -- "$MAKEFILE"; then
-            echo "No actual Makefile changes detected."
-            echo "updated=false" >> "$GITHUB_OUTPUT"
+          if [ "$current_commit_full" = "$latest_commit_full" ]; then
+            echo "Upstream is already up-to-date ($current_commit_full)."
+            echo "updated=false" >> "$GITHUB_ENV"
           else
-            echo "Makefile successfully updated."
-            echo "updated=true" >> "$GITHUB_OUTPUT"
+            latest_commit="$(echo "$latest_commit_full" | cut -b 1-7)"
+            latest_core_date="$(echo "$latest_commit_info" \
+              | jq -r '(.commit.committer.date // .commit.author.date)' \
+              | cut -c1-10 \
+              | tr '-' '.')"
+
+            sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/" ./duck/Makefile
+            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$latest_core_date/" ./duck/Makefile
+            sed -i "s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=$latest_commit_full/" ./duck/Makefile
+            sed -i "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=alpha-$latest_commit/" ./duck/Makefile
+            sed -i "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=$latest_core_date/" ./duck/Makefile
+
+            echo "updated=true" >> "$GITHUB_ENV"
           fi
 
-      - name: Commit changes
-        if: steps.update_makefile.outputs.updated == 'true'
-        shell: bash
+      - name: Commit file
+        if: env.updated == 'true'
         run: |
-          set -Eeuo pipefail
-
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-
-          git config user.name "github-actions[bot]"
-
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git config --global user.name "YourName"
           git add ./duck/Makefile
-
-          if git diff --cached --quiet; then
-            echo "No staged changes to commit."
-            exit 0
-          fi
-
-          git commit -m "Update upstream DAE $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+          git commit -m "Update $(date +%Y/%m/%d\ %H:%M:%S\ %Z)"
+        continue-on-error: true
 
       - name: Push changes
-        if: steps.update_makefile.outputs.updated == 'true'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -Eeuo pipefail
-
-          git push origin HEAD:main
+        if: env.updated == 'true'
+        uses: ad-m/github-push-action@master
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          branch: main
+        continue-on-error: true
 
       - name: Delete workflow runs
-        if: always()
         uses: Mattraks/delete-workflow-runs@main
         with:
           token: ${{ secrets.GITHUB_TOKEN }}

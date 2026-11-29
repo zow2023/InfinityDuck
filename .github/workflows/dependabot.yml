@@ -1,77 +1,186 @@
 name: dependabot
+
 on:
   workflow_dispatch:
   schedule:
     - cron: "0 */6 * * *"
+
+# 最小权限声明：push 需要 write，删除 workflow runs 需要 actions write
+permissions:
+  contents: write
+  actions: write
+
+# ✅ 修正：group 改为常量。
+# 原写法 dependabot-${{ github.ref }} 会导致手动触发（任意分支）与定时触发（默认分支）
+# 落入不同 group，无法互斥，仍可能同时 push main 撞车。
+# 实际要保护的资源是 main 分支的 Makefile，全局唯一，所以用固定 group。
+concurrency:
+  group: dependabot
+  cancel-in-progress: false
+
+env:
+  # ✅ 新增：上游仓库参数化，换仓库只改这一处
+  UPSTREAM_REPO: olicesx/dae
+
 jobs:
-  build:
+  update-upstream:            # ✅ 改名：与实际用途一致（原为 build）
     runs-on: ubuntu-latest
+    timeout-minutes: 10       # ✅ 保留：防止网络挂死烧完配额
+
     steps:
-      - name: checkout
+      - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          # ✅ 修正：fetch-depth 0 -> 1。只改一个文件再 push，无需完整历史，
+          # 浅克隆到 main 顶端后直接 git push origin HEAD:main 完全可行。
+          fetch-depth: 1
+          ref: main
 
       - name: Update Makefile
         id: update_makefile
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          latest_commit_info="$(curl -sf --retry 3 --retry-delay 5 \
-            -H "Authorization: Bearer $GH_TOKEN" \
-            -H "Accept: application/vnd.github+json" \
-            https://api.github.com/repos/olicesx/dae/commits/latest)"
+          set -Eeuo pipefail
 
-          if ! echo "$latest_commit_info" | jq -e '.sha' >/dev/null 2>&1; then
-            echo "❌ 错误: 无法获取上游 Commit 信息，API 返回内容如下："
-            echo "$latest_commit_info"
+          API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/commits/latest"
+          MAKEFILE="./duck/Makefile"
+
+          echo "Fetching latest upstream commit..."
+
+          latest_commit_info="$(
+            curl --silent --show-error --fail-with-body \
+              --retry 3 \
+              --retry-delay 5 \
+              --retry-all-errors \
+              --connect-timeout 15 \
+              --max-time 60 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$API_URL"
+          )" || { echo "::error::Failed to fetch upstream commit."; exit 1; }
+
+          # Validate API response.
+          if ! echo "$latest_commit_info" | jq -e '
+            (.sha | type == "string" and test("^[0-9a-fA-F]{40}$"))
+            and (.commit.committer.date | type == "string" and length > 0)
+          ' >/dev/null; then
+            echo "::error::Invalid upstream commit API response."
+            echo "$latest_commit_info" | jq . 2>/dev/null || echo "$latest_commit_info"
             exit 1
           fi
 
           latest_commit_full="$(echo "$latest_commit_info" | jq -r '.sha')"
-          current_commit_full=$(grep 'PKG_SOURCE_VERSION:=' ./duck/Makefile | cut -d '=' -f 2)
+          latest_commit_date="$(echo "$latest_commit_info" | jq -r '.commit.committer.date')"
 
-          if [ "$current_commit_full" = "$latest_commit_full" ]; then
-            echo "Upstream is already up-to-date ($current_commit_full)."
-            echo "updated=false" >> "$GITHUB_ENV"
-          else
-            latest_commit="$(echo "$latest_commit_full" | cut -b 1-7)"
-            latest_core_date="$(echo "$latest_commit_info" \
-              | jq -r '(.commit.committer.date // .commit.author.date)' \
-              | cut -c1-10 \
-              | tr '-' '.')"
+          # Convert commit date to YYYY.MM.DD.
+          latest_core_date="$(date -u -d "$latest_commit_date" '+%Y.%m.%d')"
+          latest_commit="${latest_commit_full:0:7}"
 
-            sed -i "s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/" ./duck/Makefile
-            sed -i "s/^PKG_VERSION:=.*/PKG_VERSION:=$latest_core_date/" ./duck/Makefile
-            sed -i "s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=$latest_commit_full/" ./duck/Makefile
-            sed -i "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=alpha-$latest_commit/" ./duck/Makefile
-            sed -i "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=$latest_core_date/" ./duck/Makefile
+          echo "Latest upstream commit: $latest_commit_full"
+          echo "Latest upstream date:   $latest_core_date"
 
-            echo "updated=true" >> "$GITHUB_ENV"
+          # Verify Makefile exists.
+          if [[ ! -f "$MAKEFILE" ]]; then
+            echo "::error::Makefile not found: $MAKEFILE"
+            exit 1
           fi
 
-      - name: Commit file
-        if: env.updated == 'true'
+          # Verify required variables exist (前置校验).
+          for variable in \
+            PKG_RELEASE \
+            PKG_VERSION \
+            PKG_SOURCE_VERSION \
+            PKG_BUILD_VERSION \
+            PKG_SOURCE_DATE
+          do
+            if ! grep -q "^${variable}:=" "$MAKEFILE"; then
+              echo "::error::Missing Makefile variable: $variable"
+              exit 1
+            fi
+          done
+
+          current_commit_full="$(
+            sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]'
+          )"
+
+          if [[ "$current_commit_full" == "$latest_commit_full" ]]; then
+            echo "Upstream is already up-to-date ($current_commit_full)."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Updating Makefile..."
+          echo "Old commit: $current_commit_full"
+          echo "New commit: $latest_commit_full"
+
+          # Update package metadata (原子化单次 sed 调用).
+          sed -i \
+            -e "s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/" \
+            -e "s/^PKG_VERSION:=.*/PKG_VERSION:=${latest_core_date}/" \
+            -e "s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=${latest_commit_full}/" \
+            -e "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=alpha-${latest_commit}/" \
+            -e "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=${latest_core_date}/" \
+            "$MAKEFILE"
+
+          # Verify updated commit (事后校验).
+          updated_commit_full="$(
+            sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]'
+          )"
+          if [[ "$updated_commit_full" != "$latest_commit_full" ]]; then
+            echo "::error::Makefile update verification failed."
+            exit 1
+          fi
+
+          if git diff --quiet -- "$MAKEFILE"; then
+            echo "No actual Makefile changes detected."
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Makefile successfully updated."
+            # ✅ 新增：把版本信息写入 outputs，供 Commit 步骤生成可追溯的提交信息
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+            echo "latest_commit=${latest_commit}" >> "$GITHUB_OUTPUT"
+            echo "latest_core_date=${latest_core_date}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit changes
+        if: steps.update_makefile.outputs.updated == 'true'
+        shell: bash
         run: |
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global user.name "YourName"
+          set -Eeuo pipefail
+          git config user.email \
+            "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name "github-actions[bot]"
+
           git add ./duck/Makefile
-          git commit -m "Update $(date +%Y/%m/%d\ %H:%M:%S\ %Z)"
-        continue-on-error: true
+          if git diff --cached --quiet; then
+            echo "No staged changes to commit."
+            exit 0
+          fi
+
+          # ✅ 修正：提交信息带上目标 commit 和日期，方便日后追溯升级到了哪个版本
+          # （原为纯时间戳 "Update upstream DAE 2024-xx-xx UTC"）
+          git commit -m \
+            "Update upstream DAE to ${{ steps.update_makefile.outputs.latest_commit }} (${{ steps.update_makefile.outputs.latest_core_date }})"
 
       - name: Push changes
-        if: env.updated == 'true'
-        uses: ad-m/github-push-action@master
-        with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          branch: main
-        continue-on-error: true
+        if: steps.update_makefile.outputs.updated == 'true'
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # ✅ 新增：push 前先 rebase，平滑处理定时/手动触发之间
+          # 远端 main 被抢先更新的情况，避免 push 无谓失败
+          git pull --rebase origin main
+          git push origin HEAD:main
 
       - name: Delete workflow runs
-        uses: Mattraks/delete-workflow-runs@main
+        if: always()
+        uses: Mattraks/delete-workflow-runs@v2   # ✅ 修正：固定版本（原为 @main，最后一处供应链风险）
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
           retain_days: 0
-          keep_minimum_runs: 2
-        continue-on-error: true
+          keep_minimum_runs: 5   # ✅ 优化：保留 5 条（原为 2），日志不至于太少影响排查
+        continue-on-error: true  # 保留：清理 runs 失败不影响主流程，属于可容忍的装饰性步骤

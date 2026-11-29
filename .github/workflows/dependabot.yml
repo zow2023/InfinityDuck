@@ -10,29 +10,26 @@ permissions:
   contents: write
   actions: write
 
-# ✅ 修正：group 改为常量。
-# 原写法 dependabot-${{ github.ref }} 会导致手动触发（任意分支）与定时触发（默认分支）
-# 落入不同 group，无法互斥，仍可能同时 push main 撞车。
-# 实际要保护的资源是 main 分支的 Makefile，全局唯一，所以用固定 group。
+# group 用固定常量：手动触发（任意分支）与定时触发（默认分支）也能互斥，
+# 避免两个 run 同时 push main 撞车
 concurrency:
   group: dependabot
   cancel-in-progress: false
 
 env:
-  # ✅ 新增：上游仓库参数化，换仓库只改这一处
+  # 上游仓库参数化，换仓库只改这一处
   UPSTREAM_REPO: olicesx/dae
 
 jobs:
-  update-upstream:            # ✅ 改名：与实际用途一致（原为 build）
+  update-upstream:
     runs-on: ubuntu-latest
-    timeout-minutes: 10       # ✅ 保留：防止网络挂死烧完配额
+    timeout-minutes: 10       # 防止网络挂死烧完配额
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # ✅ 修正：fetch-depth 0 -> 1。只改一个文件再 push，无需完整历史，
-          # 浅克隆到 main 顶端后直接 git push origin HEAD:main 完全可行。
+          # 只改一个文件再 push，浅克隆即可，无需完整历史
           fetch-depth: 1
           ref: main
 
@@ -88,13 +85,12 @@ jobs:
             exit 1
           fi
 
-          # Verify required variables exist (前置校验).
+          # ✅ 修正：仅 3 个核心变量强制要求（当前 Makefile 实际拥有的）。
+          # PKG_BUILD_VERSION / PKG_SOURCE_DATE 改为可选 —— 存在才更新，不存在则跳过。
           for variable in \
             PKG_RELEASE \
             PKG_VERSION \
-            PKG_SOURCE_VERSION \
-            PKG_BUILD_VERSION \
-            PKG_SOURCE_DATE
+            PKG_SOURCE_VERSION
           do
             if ! grep -q "^${variable}:=" "$MAKEFILE"; then
               echo "::error::Missing Makefile variable: $variable"
@@ -116,16 +112,27 @@ jobs:
           echo "Old commit: $current_commit_full"
           echo "New commit: $latest_commit_full"
 
-          # Update package metadata (原子化单次 sed 调用).
+          # Update core package metadata (单次原子 sed 调用).
           sed -i \
             -e "s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/" \
             -e "s/^PKG_VERSION:=.*/PKG_VERSION:=${latest_core_date}/" \
             -e "s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=${latest_commit_full}/" \
-            -e "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=alpha-${latest_commit}/" \
-            -e "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=${latest_core_date}/" \
             "$MAKEFILE"
 
-          # Verify updated commit (事后校验).
+          # ✅ 修正：可选变量 —— 存在才更新，不存在则跳过（不再 fail）
+          if grep -q "^PKG_BUILD_VERSION:=" "$MAKEFILE"; then
+            sed -i "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=alpha-${latest_commit}/" "$MAKEFILE"
+          else
+            echo "Skip PKG_BUILD_VERSION (not present in Makefile)."
+          fi
+
+          if grep -q "^PKG_SOURCE_DATE:=" "$MAKEFILE"; then
+            sed -i "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=${latest_core_date}/" "$MAKEFILE"
+          else
+            echo "Skip PKG_SOURCE_DATE (not present in Makefile)."
+          fi
+
+          # Verify updated commit (事后校验，只校验核心变量).
           updated_commit_full="$(
             sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]'
           )"
@@ -139,7 +146,6 @@ jobs:
             echo "updated=false" >> "$GITHUB_OUTPUT"
           else
             echo "Makefile successfully updated."
-            # ✅ 新增：把版本信息写入 outputs，供 Commit 步骤生成可追溯的提交信息
             echo "updated=true" >> "$GITHUB_OUTPUT"
             echo "latest_commit=${latest_commit}" >> "$GITHUB_OUTPUT"
             echo "latest_core_date=${latest_core_date}" >> "$GITHUB_OUTPUT"
@@ -160,8 +166,7 @@ jobs:
             exit 0
           fi
 
-          # ✅ 修正：提交信息带上目标 commit 和日期，方便日后追溯升级到了哪个版本
-          # （原为纯时间戳 "Update upstream DAE 2024-xx-xx UTC"）
+          # 提交信息带上目标 commit 和日期，方便日后追溯升级到了哪个版本
           git commit -m \
             "Update upstream DAE to ${{ steps.update_makefile.outputs.latest_commit }} (${{ steps.update_makefile.outputs.latest_core_date }})"
 
@@ -170,17 +175,16 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          # ✅ 新增：push 前先 rebase，平滑处理定时/手动触发之间
-          # 远端 main 被抢先更新的情况，避免 push 无谓失败
+          # push 前先 rebase，平滑处理远端 main 被抢先更新的情况
           git pull --rebase origin main
           git push origin HEAD:main
 
       - name: Delete workflow runs
         if: always()
-        uses: Mattraks/delete-workflow-runs@v2   # ✅ 修正：固定版本（原为 @main，最后一处供应链风险）
+        uses: Mattraks/delete-workflow-runs@v2
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
           retain_days: 0
-          keep_minimum_runs: 5   # ✅ 优化：保留 5 条（原为 2），日志不至于太少影响排查
-        continue-on-error: true  # 保留：清理 runs 失败不影响主流程，属于可容忍的装饰性步骤
+          keep_minimum_runs: 5
+        continue-on-error: true   # 清理类步骤失败不影响主流程

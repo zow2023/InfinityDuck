@@ -10,7 +10,7 @@ PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz
 PKG_SOURCE_PROTO:=git
-PKG_SOURCE_URL:=https://github.com/daeuniverse/dae.git
+PKG_SOURCE_URL:=https://github.com/olicesx/dae.git
 PKG_SOURCE_VERSION:=0d85246c7aec30ca02bf82fcae213587f162de5c
 PKG_MIRROR_HASH:=skip
 

@@ -17,8 +17,9 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # 上游仓库参数化，换仓库只改这一处
+  # 上游仓库与发布标签参数化；上游标签名变化时只需修改 UPSTREAM_TAG
   UPSTREAM_REPO: olicesx/dae
+  UPSTREAM_TAG: kdae
 
 jobs:
   update-upstream:
@@ -41,10 +42,11 @@ jobs:
         run: |
           set -Eeuo pipefail
 
-          API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/commits/latest"
+          # 读取上游当前生产发布标签（当前为 kdae），而不是旧的 latest 标签
+          API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/commits/${UPSTREAM_TAG}"
           MAKEFILE="./duck/Makefile"
 
-          echo "Fetching latest upstream commit..."
+          echo "Fetching upstream tag: ${UPSTREAM_TAG} ..."
 
           latest_commit_info="$(
             curl --silent --show-error --fail-with-body \
@@ -76,8 +78,9 @@ jobs:
           latest_core_date="$(date -u -d "$latest_commit_date" '+%Y.%m.%d')"
           latest_commit="${latest_commit_full:0:7}"
 
-          echo "Latest upstream commit: $latest_commit_full"
-          echo "Latest upstream date:   $latest_core_date"
+          echo "Upstream tag:            $UPSTREAM_TAG"
+          echo "Tagged upstream commit:  $latest_commit_full"
+          echo "Tagged upstream date:    $latest_core_date"
 
           # Verify Makefile exists.
           if [[ ! -f "$MAKEFILE" ]]; then
@@ -121,7 +124,7 @@ jobs:
 
           # ✅ 修正：可选变量 —— 存在才更新，不存在则跳过（不再 fail）
           if grep -q "^PKG_BUILD_VERSION:=" "$MAKEFILE"; then
-            sed -i "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=alpha-${latest_commit}/" "$MAKEFILE"
+            sed -i "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=${UPSTREAM_TAG}-${latest_commit}/" "$MAKEFILE"
           else
             echo "Skip PKG_BUILD_VERSION (not present in Makefile)."
           fi
@@ -168,7 +171,7 @@ jobs:
 
           # 提交信息带上目标 commit 和日期，方便日后追溯升级到了哪个版本
           git commit -m \
-            "Update upstream DAE to ${{ steps.update_makefile.outputs.latest_commit }} (${{ steps.update_makefile.outputs.latest_core_date }})"
+            "Update upstream DAE ${UPSTREAM_TAG} to ${{ steps.update_makefile.outputs.latest_commit }} (${{ steps.update_makefile.outputs.latest_core_date }})"
 
       - name: Push changes
         if: steps.update_makefile.outputs.updated == 'true'
@@ -187,4 +190,4 @@ jobs:
           repository: ${{ github.repository }}
           retain_days: 0
           keep_minimum_runs: 5
-        continue-on-error: true   # 清理类步骤失败不影响主流程
+        continue-on-error: true

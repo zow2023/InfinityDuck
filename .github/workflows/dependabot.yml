@@ -5,12 +5,12 @@ on:
   schedule:
     - cron: "0 */12 * * *"
 
-# 最小权限声明：push 需要 write，删除 workflow runs 需要 actions write
+# 最小权限声明：push 需要 contents: write，删除 workflow runs 需要 actions: write
 permissions:
   contents: write
   actions: write
 
-# group 用固定常量：手动触发（任意分支）与定时触发（默认分支）也能互斥，
+# 固定常量 group：手动触发（任意分支）与定时触发（默认分支）互斥，
 # 避免两个 run 同时 push main 撞车
 concurrency:
   group: dependabot
@@ -19,21 +19,23 @@ concurrency:
 env:
   # 只需指定上游仓库；发布 Tag 名称由 workflow 自动发现
   UPSTREAM_REPO: olicesx/dae
+  # 可选：只接受匹配该扩展正则的 Tag；留空 = 接受全部 Tag。
+  # 例如只认语义化版本：'^v[0-9]+\.[0-9]+\.[0-9]+$'
+  TAG_FILTER: ""
 
 jobs:
   update-upstream:
     runs-on: ubuntu-latest
-    timeout-minutes: 10       # 防止网络挂死烧完配额
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          # 只改一个文件再 push，浅克隆即可，无需完整历史
           fetch-depth: 1
           ref: main
 
-      - name: Update Makefile
+      - name: Discover upstream tag and update Makefile
         id: update_makefile
         shell: bash
         run: |
@@ -52,22 +54,35 @@ jobs:
           git -C "$TAG_TMP_DIR" fetch --quiet --force --depth=1 \
             "$UPSTREAM_URL" 'refs/tags/*:refs/tags/*'
 
-          latest_tag_line="$(
-            git -C "$TAG_TMP_DIR" for-each-ref \
-              --sort=-creatordate \
-              --format='%(creatordate:unix):%(refname:strip=2)' \
-              refs/tags | head -n 1
-          )"
+          # 先将完整排序结果写入文件，再逐行筛选。
+          # 避免 while 提前 break 关闭管道，触发 set -o pipefail 下的 SIGPIPE。
+          TAG_LIST_FILE="${TAG_TMP_DIR}/tags.txt"
+          git -C "$TAG_TMP_DIR" for-each-ref \
+            --sort=refname \
+            --sort=-creatordate \
+            --format='%(creatordate:unix):%(refname:strip=2)' \
+            refs/tags > "$TAG_LIST_FILE"
+
+          # 按创建时间倒序，取第一个匹配 TAG_FILTER 的 Tag（空 = 全部接受）。
+          re="${TAG_FILTER}"
+          latest_tag_line=""
+          while IFS= read -r line; do
+            candidate="${line#*:}"
+            if [[ -z "$re" ]] || [[ "$candidate" =~ $re ]]; then
+              latest_tag_line="$line"
+              break
+            fi
+          done < "$TAG_LIST_FILE"
 
           if [[ -z "$latest_tag_line" ]]; then
-            echo "::error::No upstream tags were found."
+            echo "::error::No matching upstream tag was found (TAG_FILTER='${TAG_FILTER}')."
             exit 1
           fi
 
           latest_tag_timestamp="${latest_tag_line%%:*}"
           latest_tag="${latest_tag_line#*:}"
 
-          if [[ ! "$latest_tag_timestamp" =~ ^[0-9]+$ || -z "$latest_tag" ]]; then
+          if [[ ! "$latest_tag_timestamp" =~ ^-?[0-9]+$ || -z "$latest_tag" ]]; then
             echo "::error::Failed to parse the newest upstream tag metadata."
             exit 1
           fi
@@ -84,9 +99,19 @@ jobs:
           # Convert commit date to YYYY.MM.DD.
           latest_core_date="$(date -u -d "$latest_commit_date" '+%Y.%m.%d')"
           latest_commit="${latest_commit_full:0:7}"
-          latest_build_version="${latest_tag}-${latest_commit}"
+
+          # Tag 原名用于识别、日志和提交信息；写入 Makefile 前规范化版本字符串。
+          # 只保留常见包版本安全字符，其他字符统一替换为下划线。
+          safe_latest_tag="$(printf '%s' "$latest_tag" | sed 's/[^A-Za-z0-9._+-]/_/g')"
+          latest_build_version="${safe_latest_tag}-${latest_commit}"
+
+          if [[ ! "$latest_build_version" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "::error::Invalid normalized build version: $latest_build_version"
+            exit 1
+          fi
 
           echo "Newest upstream tag:     $latest_tag"
+          echo "Normalized build tag:    $safe_latest_tag"
           echo "Tag creation timestamp:  $latest_tag_timestamp"
           echo "Tagged upstream commit:  $latest_commit_full"
           echo "Tagged upstream date:    $latest_core_date"
@@ -97,8 +122,7 @@ jobs:
             exit 1
           fi
 
-          # ✅ 修正：仅 3 个核心变量强制要求（当前 Makefile 实际拥有的）。
-          # PKG_BUILD_VERSION / PKG_SOURCE_DATE 改为可选 —— 存在才更新，不存在则跳过。
+          # 仅 3 个核心变量强制要求；PKG_BUILD_VERSION / PKG_SOURCE_DATE 存在才更新。
           for variable in \
             PKG_RELEASE \
             PKG_VERSION \
@@ -116,7 +140,7 @@ jobs:
 
           current_build_version=""
           has_build_version=false
-          if grep -q "^PKG_BUILD_VERSION:=" "$MAKEFILE"; then
+          if grep -q '^PKG_BUILD_VERSION:=' "$MAKEFILE"; then
             has_build_version=true
             current_build_version="$(sed -n 's/^PKG_BUILD_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]')"
           fi
@@ -136,34 +160,43 @@ jobs:
           echo "New tag:    $latest_tag"
 
           # Update core package metadata (单次原子 sed 调用).
+          # PKG_RELEASE 重置为 1：上游代码变化视为新包（OpenWrt 惯例）；
+          # 若依赖人工递增请删除此行。
           sed -i \
-            -e "s/^PKG_RELEASE:=.*/PKG_RELEASE:=1/" \
+            -e 's/^PKG_RELEASE:=.*/PKG_RELEASE:=1/' \
             -e "s/^PKG_VERSION:=.*/PKG_VERSION:=${latest_core_date}/" \
             -e "s/^PKG_SOURCE_VERSION:=.*/PKG_SOURCE_VERSION:=${latest_commit_full}/" \
             "$MAKEFILE"
 
-          # ✅ 修正：可选变量 —— 存在才更新，不存在则跳过（不再 fail）
+          # 可选变量 —— 存在才更新。latest_build_version 已规范化，
+          # 不含 sed 替换串中的反斜杠、& 或 | 等特殊字符。
           if [[ "$has_build_version" == true ]]; then
-            # 转义 sed 替换串中的特殊字符，避免特殊 Tag 名称破坏替换命令。
-            escaped_build_version="$(printf '%s' "$latest_build_version" | sed 's/[\\&|]/\\&/g')"
-            sed -i "s|^PKG_BUILD_VERSION:=.*|PKG_BUILD_VERSION:=${escaped_build_version}|" "$MAKEFILE"
+            sed -i "s|^PKG_BUILD_VERSION:=.*|PKG_BUILD_VERSION:=${latest_build_version}|" "$MAKEFILE"
           else
             echo "Skip PKG_BUILD_VERSION (not present in Makefile)."
           fi
 
-          if grep -q "^PKG_SOURCE_DATE:=" "$MAKEFILE"; then
+          if grep -q '^PKG_SOURCE_DATE:=' "$MAKEFILE"; then
             sed -i "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=${latest_core_date}/" "$MAKEFILE"
           else
             echo "Skip PKG_SOURCE_DATE (not present in Makefile)."
           fi
 
-          # Verify updated commit (事后校验，只校验核心变量).
+          # Verify updated values after modification.
           updated_commit_full="$(
             sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]'
           )"
           if [[ "$updated_commit_full" != "$latest_commit_full" ]]; then
-            echo "::error::Makefile update verification failed."
+            echo "::error::Makefile commit update verification failed."
             exit 1
+          fi
+
+          if [[ "$has_build_version" == true ]]; then
+            updated_build_version="$(sed -n 's/^PKG_BUILD_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]')"
+            if [[ "$updated_build_version" != "$latest_build_version" ]]; then
+              echo "::error::Makefile build version update verification failed."
+              exit 1
+            fi
           fi
 
           if git diff --quiet -- "$MAKEFILE"; then
@@ -179,6 +212,11 @@ jobs:
 
       - name: Commit changes
         if: steps.update_makefile.outputs.updated == 'true'
+        env:
+          # 经 env 间接引用，避免上游 Tag 名被直接展开进 run 脚本造成注入。
+          LATEST_TAG: ${{ steps.update_makefile.outputs.latest_tag }}
+          LATEST_COMMIT: ${{ steps.update_makefile.outputs.latest_commit }}
+          LATEST_CORE_DATE: ${{ steps.update_makefile.outputs.latest_core_date }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -192,18 +230,27 @@ jobs:
             exit 0
           fi
 
-          # 提交信息带上目标 commit 和日期，方便日后追溯升级到了哪个版本
+          # 提交信息带上目标 Tag、Commit 和日期，方便日后追溯升级记录。
           git commit -m \
-            "Update upstream DAE ${{ steps.update_makefile.outputs.latest_tag }} to ${{ steps.update_makefile.outputs.latest_commit }} (${{ steps.update_makefile.outputs.latest_core_date }})"
+            "Update upstream DAE ${LATEST_TAG} to ${LATEST_COMMIT} (${LATEST_CORE_DATE})"
 
       - name: Push changes
         if: steps.update_makefile.outputs.updated == 'true'
         shell: bash
         run: |
           set -Eeuo pipefail
-          # push 前先 rebase，平滑处理远端 main 被抢先更新的情况
-          git pull --rebase origin main
-          git push origin HEAD:main
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then
+              break
+            fi
+
+            echo "Push failed on attempt $attempt, rebasing onto latest main..."
+            git pull --rebase --autostash origin main
+
+            if [[ "$attempt" -eq 3 ]]; then
+              git push origin HEAD:main
+            fi
+          done
 
       - name: Delete workflow runs
         if: always()

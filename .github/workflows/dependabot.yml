@@ -137,6 +137,7 @@ jobs:
           current_commit_full="$(
             sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]'
           )"
+          current_pkg_version="$(sed -n 's/^PKG_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]')"
 
           current_build_version=""
           has_build_version=false
@@ -145,10 +146,28 @@ jobs:
             current_build_version="$(sed -n 's/^PKG_BUILD_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]')"
           fi
 
-          # 同时比较 SHA 和构建标签：即使新 Tag 与旧 Tag 指向同一 Commit，
-          # 只要 Tag 名称变化，也会更新 PKG_BUILD_VERSION。
-          if [[ "$current_commit_full" == "$latest_commit_full" ]] && \
-             { [[ "$has_build_version" == false ]] || [[ "$current_build_version" == "$latest_build_version" ]]; }; then
+          current_source_date=""
+          has_source_date=false
+          if grep -q '^PKG_SOURCE_DATE:=' "$MAKEFILE"; then
+            has_source_date=true
+            current_source_date="$(sed -n 's/^PKG_SOURCE_DATE:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]')"
+          fi
+
+          # 比较所有由本 workflow 管理的版本字段。
+          # 即使 SHA 没变，Tag 改名或可选日期字段过期也会触发修正。
+          is_up_to_date=true
+          [[ "$current_commit_full" == "$latest_commit_full" ]] || is_up_to_date=false
+          [[ "$current_pkg_version" == "$latest_core_date" ]] || is_up_to_date=false
+          if [[ "$has_build_version" == true ]] && \
+             [[ "$current_build_version" != "$latest_build_version" ]]; then
+            is_up_to_date=false
+          fi
+          if [[ "$has_source_date" == true ]] && \
+             [[ "$current_source_date" != "$latest_core_date" ]]; then
+            is_up_to_date=false
+          fi
+
+          if [[ "$is_up_to_date" == true ]]; then
             echo "Upstream is already up-to-date ($latest_tag / $current_commit_full)."
             echo "updated=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -176,7 +195,7 @@ jobs:
             echo "Skip PKG_BUILD_VERSION (not present in Makefile)."
           fi
 
-          if grep -q '^PKG_SOURCE_DATE:=' "$MAKEFILE"; then
+          if [[ "$has_source_date" == true ]]; then
             sed -i "s/^PKG_SOURCE_DATE:=.*/PKG_SOURCE_DATE:=${latest_core_date}/" "$MAKEFILE"
           else
             echo "Skip PKG_SOURCE_DATE (not present in Makefile)."
@@ -195,6 +214,14 @@ jobs:
             updated_build_version="$(sed -n 's/^PKG_BUILD_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]')"
             if [[ "$updated_build_version" != "$latest_build_version" ]]; then
               echo "::error::Makefile build version update verification failed."
+              exit 1
+            fi
+          fi
+
+          if [[ "$has_source_date" == true ]]; then
+            updated_source_date="$(sed -n 's/^PKG_SOURCE_DATE:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]')"
+            if [[ "$updated_source_date" != "$latest_core_date" ]]; then
+              echo "::error::Makefile source date update verification failed."
               exit 1
             fi
           fi
@@ -241,15 +268,17 @@ jobs:
           set -Eeuo pipefail
           for attempt in 1 2 3; do
             if git push origin HEAD:main; then
-              break
+              echo "Push succeeded on attempt $attempt."
+              exit 0
+            fi
+
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "::error::Push failed after 3 attempts."
+              exit 1
             fi
 
             echo "Push failed on attempt $attempt, rebasing onto latest main..."
             git pull --rebase --autostash origin main
-
-            if [[ "$attempt" -eq 3 ]]; then
-              git push origin HEAD:main
-            fi
           done
 
       - name: Delete workflow runs

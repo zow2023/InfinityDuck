@@ -3,7 +3,7 @@ name: dependabot
 on:
   workflow_dispatch:
   schedule:
-    - cron: "0 */6 * * *"
+    - cron: "0 */12 * * *"
 
 # 最小权限声明：push 需要 write，删除 workflow runs 需要 actions write
 permissions:
@@ -17,9 +17,8 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # 上游仓库与发布标签参数化；上游标签名变化时只需修改 UPSTREAM_TAG
+  # 只需指定上游仓库；发布 Tag 名称由 workflow 自动发现
   UPSTREAM_REPO: olicesx/dae
-  UPSTREAM_TAG: kdae
 
 jobs:
   update-upstream:
@@ -37,48 +36,58 @@ jobs:
       - name: Update Makefile
         id: update_makefile
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -Eeuo pipefail
 
-          # 读取上游当前生产发布标签（当前为 kdae），而不是旧的 latest 标签
-          API_URL="https://api.github.com/repos/${UPSTREAM_REPO}/commits/${UPSTREAM_TAG}"
           MAKEFILE="./duck/Makefile"
+          UPSTREAM_URL="https://github.com/${UPSTREAM_REPO}.git"
+          TAG_TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TAG_TMP_DIR"' EXIT
 
-          echo "Fetching upstream tag: ${UPSTREAM_TAG} ..."
+          # 在独立临时仓库中抓取上游全部 Tag，不污染当前仓库的 refs/tags。
+          # Git 的 creatordate 对 Annotated Tag 使用 tagger date，
+          # 对 Lightweight Tag 使用目标 Commit 的 committer date。
+          echo "Discovering the newest upstream tag from ${UPSTREAM_REPO} ..."
+          git init -q "$TAG_TMP_DIR"
+          git -C "$TAG_TMP_DIR" fetch --quiet --force --depth=1 \
+            "$UPSTREAM_URL" 'refs/tags/*:refs/tags/*'
 
-          latest_commit_info="$(
-            curl --silent --show-error --fail-with-body \
-              --retry 3 \
-              --retry-delay 5 \
-              --retry-all-errors \
-              --connect-timeout 15 \
-              --max-time 60 \
-              -H "Authorization: Bearer ${GH_TOKEN}" \
-              -H "Accept: application/vnd.github+json" \
-              -H "X-GitHub-Api-Version: 2022-11-28" \
-              "$API_URL"
-          )" || { echo "::error::Failed to fetch upstream commit."; exit 1; }
+          latest_tag_line="$(
+            git -C "$TAG_TMP_DIR" for-each-ref \
+              --sort=-creatordate \
+              --format='%(creatordate:unix):%(refname:strip=2)' \
+              refs/tags | head -n 1
+          )"
 
-          # Validate API response.
-          if ! echo "$latest_commit_info" | jq -e '
-            (.sha | type == "string" and test("^[0-9a-fA-F]{40}$"))
-            and (.commit.committer.date | type == "string" and length > 0)
-          ' >/dev/null; then
-            echo "::error::Invalid upstream commit API response."
-            echo "$latest_commit_info" | jq . 2>/dev/null || echo "$latest_commit_info"
+          if [[ -z "$latest_tag_line" ]]; then
+            echo "::error::No upstream tags were found."
             exit 1
           fi
 
-          latest_commit_full="$(echo "$latest_commit_info" | jq -r '.sha')"
-          latest_commit_date="$(echo "$latest_commit_info" | jq -r '.commit.committer.date')"
+          latest_tag_timestamp="${latest_tag_line%%:*}"
+          latest_tag="${latest_tag_line#*:}"
+
+          if [[ ! "$latest_tag_timestamp" =~ ^[0-9]+$ || -z "$latest_tag" ]]; then
+            echo "::error::Failed to parse the newest upstream tag metadata."
+            exit 1
+          fi
+
+          # ^{commit} 会自动剥离 Annotated Tag，得到真正的 Commit SHA。
+          latest_commit_full="$(git -C "$TAG_TMP_DIR" rev-parse "refs/tags/${latest_tag}^{commit}")"
+          latest_commit_date="$(git -C "$TAG_TMP_DIR" show -s --format=%cI "$latest_commit_full")"
+
+          if [[ ! "$latest_commit_full" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo "::error::Invalid upstream commit SHA: $latest_commit_full"
+            exit 1
+          fi
 
           # Convert commit date to YYYY.MM.DD.
           latest_core_date="$(date -u -d "$latest_commit_date" '+%Y.%m.%d')"
           latest_commit="${latest_commit_full:0:7}"
+          latest_build_version="${latest_tag}-${latest_commit}"
 
-          echo "Upstream tag:            $UPSTREAM_TAG"
+          echo "Newest upstream tag:     $latest_tag"
+          echo "Tag creation timestamp:  $latest_tag_timestamp"
           echo "Tagged upstream commit:  $latest_commit_full"
           echo "Tagged upstream date:    $latest_core_date"
 
@@ -105,8 +114,18 @@ jobs:
             sed -n 's/^PKG_SOURCE_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]'
           )"
 
-          if [[ "$current_commit_full" == "$latest_commit_full" ]]; then
-            echo "Upstream is already up-to-date ($current_commit_full)."
+          current_build_version=""
+          has_build_version=false
+          if grep -q "^PKG_BUILD_VERSION:=" "$MAKEFILE"; then
+            has_build_version=true
+            current_build_version="$(sed -n 's/^PKG_BUILD_VERSION:=//p' "$MAKEFILE" | head -n 1 | tr -d '[:space:]')"
+          fi
+
+          # 同时比较 SHA 和构建标签：即使新 Tag 与旧 Tag 指向同一 Commit，
+          # 只要 Tag 名称变化，也会更新 PKG_BUILD_VERSION。
+          if [[ "$current_commit_full" == "$latest_commit_full" ]] && \
+             { [[ "$has_build_version" == false ]] || [[ "$current_build_version" == "$latest_build_version" ]]; }; then
+            echo "Upstream is already up-to-date ($latest_tag / $current_commit_full)."
             echo "updated=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -114,6 +133,7 @@ jobs:
           echo "Updating Makefile..."
           echo "Old commit: $current_commit_full"
           echo "New commit: $latest_commit_full"
+          echo "New tag:    $latest_tag"
 
           # Update core package metadata (单次原子 sed 调用).
           sed -i \
@@ -123,8 +143,10 @@ jobs:
             "$MAKEFILE"
 
           # ✅ 修正：可选变量 —— 存在才更新，不存在则跳过（不再 fail）
-          if grep -q "^PKG_BUILD_VERSION:=" "$MAKEFILE"; then
-            sed -i "s/^PKG_BUILD_VERSION:=.*/PKG_BUILD_VERSION:=${UPSTREAM_TAG}-${latest_commit}/" "$MAKEFILE"
+          if [[ "$has_build_version" == true ]]; then
+            # 转义 sed 替换串中的特殊字符，避免特殊 Tag 名称破坏替换命令。
+            escaped_build_version="$(printf '%s' "$latest_build_version" | sed 's/[\\&|]/\\&/g')"
+            sed -i "s|^PKG_BUILD_VERSION:=.*|PKG_BUILD_VERSION:=${escaped_build_version}|" "$MAKEFILE"
           else
             echo "Skip PKG_BUILD_VERSION (not present in Makefile)."
           fi
@@ -152,6 +174,7 @@ jobs:
             echo "updated=true" >> "$GITHUB_OUTPUT"
             echo "latest_commit=${latest_commit}" >> "$GITHUB_OUTPUT"
             echo "latest_core_date=${latest_core_date}" >> "$GITHUB_OUTPUT"
+            echo "latest_tag=${latest_tag}" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Commit changes
@@ -171,7 +194,7 @@ jobs:
 
           # 提交信息带上目标 commit 和日期，方便日后追溯升级到了哪个版本
           git commit -m \
-            "Update upstream DAE ${UPSTREAM_TAG} to ${{ steps.update_makefile.outputs.latest_commit }} (${{ steps.update_makefile.outputs.latest_core_date }})"
+            "Update upstream DAE ${{ steps.update_makefile.outputs.latest_tag }} to ${{ steps.update_makefile.outputs.latest_commit }} (${{ steps.update_makefile.outputs.latest_core_date }})"
 
       - name: Push changes
         if: steps.update_makefile.outputs.updated == 'true'
@@ -189,5 +212,5 @@ jobs:
           token: ${{ secrets.GITHUB_TOKEN }}
           repository: ${{ github.repository }}
           retain_days: 0
-          keep_minimum_runs: 5
+          keep_minimum_runs: 2
         continue-on-error: true

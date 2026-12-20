@@ -8,6 +8,7 @@
                 "/var/log/duck/duck.log": [ "read" ],
                 "/etc/init.d/duck status": [ "exec" ],
                 "/etc/init.d/duck hot_reload": [ "exec" ],
+                "/etc/init.d/duck start": [ "exec" ],
                 "/etc/init.d/duck restart": [ "exec" ],
                 "/bin/chmod 0600 /etc/duck/config.dae": [ "exec" ],
                 "/var/run/dae.pid": [ "read" ],
